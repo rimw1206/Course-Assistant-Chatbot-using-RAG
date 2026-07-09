@@ -1,0 +1,205 @@
+# ============================================================
+#   AI RAG CHATBOT — Docker Compose
+#   Tech Stack: ReactJS | NodeJS | Python | MongoDB | ChromaDB
+# ============================================================
+
+services:
+
+  # ─────────────────────────────────────────────────────────
+  # 🍃 MONGODB — Database chính (users, courses, chat, ...)
+  # ─────────────────────────────────────────────────────────
+  mongodb:
+    image: mongo:7.0
+    container_name: rag_mongodb
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-admin123}
+      MONGO_INITDB_DATABASE: ${MONGO_DB_NAME:-rag_chatbot}
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+      - ./scripts/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    networks:
+      - rag_network
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────────────────
+  # 🎨 MONGO EXPRESS — GUI quản lý MongoDB
+  # ─────────────────────────────────────────────────────────
+  mongo-express:
+    image: mongo-express:latest
+    container_name: rag_mongo_express
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      ME_CONFIG_MONGODB_ADMINUSERNAME: ${MONGO_ROOT_USER:-admin}
+      ME_CONFIG_MONGODB_ADMINPASSWORD: ${MONGO_ROOT_PASSWORD:-admin123}
+      ME_CONFIG_MONGODB_URL: mongodb://${MONGO_ROOT_USER:-admin}:${MONGO_ROOT_PASSWORD:-admin123}@mongodb:27017/
+      ME_CONFIG_BASICAUTH_USERNAME: ${MEXPRESS_USER:-admin}
+      ME_CONFIG_BASICAUTH_PASSWORD: ${MEXPRESS_PASS:-admin123}
+    ports:
+      - "8081:8081"
+    networks:
+      - rag_network
+
+  # ─────────────────────────────────────────────────────────
+  # 🔮 CHROMADB — Vector Database cho RAG
+  # ─────────────────────────────────────────────────────────
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: rag_chromadb
+    restart: unless-stopped
+    environment:
+      ANONYMIZED_TELEMETRY: "False"
+      IS_PERSISTENT: "TRUE"
+    ports:
+      - "8000:8000"
+    volumes:
+      - chromadb_data:/chroma/chroma
+    networks:
+      - rag_network
+
+
+  # ─────────────────────────────────────────────────────────
+  # 🐍 PYTHON RAG SERVICE — Ingestion, Embedding, Query
+  # ─────────────────────────────────────────────────────────
+  python-service:
+    build:
+      context: ./python-service
+      dockerfile: Dockerfile
+    container_name: rag_python
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      chromadb:
+        condition: service_started
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GOOGLE_API_KEY: ${GEMINI_API_KEY}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3-flash-preview}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-2-preview}
+      LLAMA_CLOUD_API_KEY: ${LLAMA_CLOUD_API_KEY:-}
+      SUMMARIZE_MODEL: ${SUMMARIZE_MODEL:-gemma-3-27b-it}
+      MEMORY_COMPRESSION_THRESHOLD: ${MEMORY_COMPRESSION_THRESHOLD:-10}
+      MEMORY_BUFFER_SIZE: ${MEMORY_BUFFER_SIZE:-4}
+      MEMORY_SEMANTIC_TOP_K: ${MEMORY_SEMANTIC_TOP_K:-3}
+      MONGODB_URI: mongodb://${MONGO_ROOT_USER:-admin}:${MONGO_ROOT_PASSWORD:-admin123}@mongodb:27017/${MONGO_DB_NAME:-rag_chatbot}?authSource=admin
+      MONGO_DB_NAME: ${MONGO_DB_NAME:-rag_chatbot}
+      CHROMA_HOST: chromadb
+      CHROMA_PORT: 8000
+      CHROMA_TOKEN: ${CHROMA_TOKEN:-rag-secret-token}
+      CHUNK_SIZE: ${CHUNK_SIZE:-500}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-50}
+      BM25_WEIGHT: ${BM25_WEIGHT:-0.4}
+      DENSE_WEIGHT: ${DENSE_WEIGHT:-0.6}
+
+      UPLOAD_DIR: /app/uploads
+      BM25_INDEX_DIR: /app/bm25_indexes
+      BACKEND_INTERNAL_URL: http://backend:5000
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-internal-secret-change-me}
+    ports:
+      - "8001:8001"
+    volumes:
+      - uploads_data:/app/uploads
+      - bm25_index_data:/app/bm25_indexes
+    networks:
+      - rag_network
+    healthcheck:
+          test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health')\""]
+          interval: 15s
+          timeout: 5s
+          retries: 5
+
+  # ─────────────────────────────────────────────────────────
+  # 🟢 NODE.JS BACKEND — REST API chính (Auth, Chat, Admin)
+  # ─────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: rag_backend
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 5000
+      MONGODB_URI: mongodb://${MONGO_ROOT_USER:-admin}:${MONGO_ROOT_PASSWORD:-admin123}@mongodb:27017/${MONGO_DB_NAME:-rag_chatbot}?authSource=admin
+      MONGO_DB_NAME: ${MONGO_DB_NAME:-rag_chatbot}
+      JWT_SECRET: ${JWT_SECRET:-supersecret-jwt-key-change-me}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET}
+      GOOGLE_CALLBACK_URL: ${GOOGLE_CALLBACK_URL:-http://localhost:5000/api/auth/google/callback}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-chungchi.chungduong@gmail.com}
+      PYTHON_SERVICE_URL: http://python-service:8001
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      UPLOAD_DIR: /app/uploads
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-internal-secret-change-me}
+    ports:
+      - "5000:5000"
+    volumes:
+      - uploads_data:/app/uploads
+    networks:
+      - rag_network
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:5000/api/health" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────────────────
+  # ⚛️ REACT FRONTEND (Chế độ Development với Vite)
+  # ─────────────────────────────────────────────────────────
+  frontend:
+    image: node:20-alpine
+    working_dir: /app
+    container_name: rag_frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3000:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    environment:
+      - CHOKIDAR_USEPOLLING=true
+      - WATCHPACK_POLLING=true
+      - VITE_API_URL=${REACT_APP_API_URL:-http://localhost:5000/api}
+      - VITE_GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
+    command: sh -c "npm install && npm run dev -- --host"
+    networks:
+      - rag_network
+
+# ─────────────────────────────────────────────────────────
+# 🗂️ VOLUMES
+# ─────────────────────────────────────────────────────────
+volumes:
+  mongodb_data:
+    driver: local
+  chromadb_data:
+    driver: local
+  uploads_data:
+    driver: local
+  bm25_index_data:
+    driver: local
+
+# ─────────────────────────────────────────────────────────
+# 🌐 NETWORKS
+# ─────────────────────────────────────────────────────────
+networks:
+  rag_network:
+    driver: bridge
